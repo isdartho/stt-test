@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Environments
+venv/
+env/
+ENV/
+.venv
+
+# Generated & test sample files
+sample.wav
+*.wav
+*.mp3
+*.flac
+*.m4a
+
+# Model caches & HuggingFace
+.cache/
+huggingface/
+
+# IDE & System files
+.DS_Store
+.idea/
+.vscode/
