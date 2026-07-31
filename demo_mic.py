@@ -6,7 +6,11 @@ Uses non-blocking queueing to eliminate hardware buffer overflows.
 Press Ctrl+C to stop listening.
 """
 
+import logging
 from stt import SpeechToText
+
+# Configure logging so library messages are visible
+logging.basicConfig(level=logging.INFO, format="[%(name)s %(levelname)s] %(message)s")
 
 
 def on_chunk_transcribed(text: str, result):
@@ -21,7 +25,7 @@ def main():
     
     # Initialize model
     stt = SpeechToText(
-        model_size="medium",
+        model_size="base",
         device="mps",
         compute_type="int8"
     )

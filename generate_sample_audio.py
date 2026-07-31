@@ -20,9 +20,10 @@ def generate_test_wav(
     num_samples = int(duration_sec * sample_rate)
     t = np.linspace(0, duration_sec, num_samples, endpoint=False)
     
-    # Synthesize multi-frequency tone pattern
-    freq_sweep = np.linspace(300, 800, num_samples)
-    audio_signal = 0.5 * np.sin(2 * np.pi * freq_sweep * t)
+    # Synthesize proper linear chirp signal (300Hz → 800Hz)
+    f0, f1 = 300.0, 800.0
+    phase = 2 * np.pi * (f0 * t + (f1 - f0) / (2 * duration_sec) * t ** 2)
+    audio_signal = 0.5 * np.sin(phase)
     
     # Convert to 16-bit signed integer PCM
     pcm16 = (audio_signal * 32767).astype(np.int16)

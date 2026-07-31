@@ -12,17 +12,13 @@ import time
 import logging
 from dataclasses import dataclass, field
 from queue import Queue, Empty
-from typing import List, Optional, Generator, Callable, Dict, Any, Union
+from typing import List, Optional, Generator, Callable, Dict, Any
 import numpy as np
 
-# Configure logging
+# [Fix #11] Library logging best practice: default to NullHandler,
+# let the application configure output handlers.
 logger = logging.getLogger("STT")
-if not logger.handlers:
-    handler = logging.StreamHandler()
-    formatter = logging.Formatter("[%(name)s %(levelname)s] %(message)s")
-    handler.setFormatter(formatter)
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
+logger.addHandler(logging.NullHandler())
 
 # Optional Imports
 try:
@@ -146,6 +142,10 @@ class SpeechToText:
             if hf_pipeline is None:
                 raise ImportError("PyTorch & transformers are required for MPS/transformers backend. Install `pip install torch transformers`.")
             
+            # [Fix #8] Warn when compute_type is explicitly set but has no effect
+            if compute_type != "int8":
+                logger.warning(f"compute_type='{compute_type}' has no effect with the 'transformers' backend (only used by faster-whisper).")
+            
             model_id = f"openai/whisper-{model_size}" if not model_size.startswith("openai/") else model_size
             torch_dtype = torch.float16 if self.device in ["mps", "cuda"] else torch.float32
             
@@ -193,6 +193,14 @@ class SpeechToText:
                 logger.warning("MPS device requested but PyTorch MPS is not available. Falling back to CPU.")
                 return "cpu"
         
+        # [Fix #3] Validate CUDA availability just like MPS
+        if req == "cuda":
+            if torch and torch.cuda.is_available():
+                return "cuda"
+            else:
+                logger.warning("CUDA device requested but no NVIDIA GPU detected. Falling back to CPU.")
+                return "cpu"
+        
         return req
 
     def _resolve_backend(self, requested_backend: str, resolved_device: str) -> str:
@@ -208,6 +216,82 @@ class SpeechToText:
             else:
                 raise RuntimeError("No STT backend available. Install `faster-whisper` or `transformers`.")
         return req
+
+    def _parse_faster_whisper_output(
+        self,
+        segments_raw,
+        info,
+        start_time: float,
+        word_timestamps: bool,
+        fallback_audio_length: int = 0,
+        fallback_sample_rate: float = 16000.0,
+    ) -> TranscriptionResult:
+        """
+        [Fix #5] Shared helper to convert raw faster-whisper output into TranscriptionResult.
+        Eliminates duplicated segment-parsing logic across transcribe_file and transcribe_audio_data.
+        """
+        segments: List[SegmentData] = []
+        full_text_parts: List[str] = []
+
+        for seg in segments_raw:
+            words = []
+            if word_timestamps and getattr(seg, "words", None):
+                words = [
+                    WordTiming(
+                        word=w.word,
+                        start=w.start,
+                        end=w.end,
+                        probability=w.probability,
+                    )
+                    for w in seg.words
+                ]
+            
+            segments.append(
+                SegmentData(
+                    id=seg.id,
+                    start=seg.start,
+                    end=seg.end,
+                    text=seg.text,
+                    avg_logprob=seg.avg_logprob,
+                    no_speech_prob=seg.no_speech_prob,
+                    words=words,
+                )
+            )
+            if seg.text.strip():
+                full_text_parts.append(seg.text.strip())
+
+        transcription_time = time.time() - start_time
+        duration = getattr(info, "duration", 0.0)
+        if duration == 0.0 and fallback_audio_length > 0:
+            duration = fallback_audio_length / fallback_sample_rate
+
+        return TranscriptionResult(
+            text=" ".join(full_text_parts),
+            language=getattr(info, "language", "unknown"),
+            language_probability=getattr(info, "language_probability", 0.0),
+            duration=duration,
+            segments=segments,
+            transcription_time_sec=transcription_time,
+        )
+
+    @staticmethod
+    def _normalize_audio(audio_data: np.ndarray) -> np.ndarray:
+        """
+        [Fix #2] Normalize audio to float32 in [-1.0, 1.0] range.
+        Handles any integer PCM bit depth (16-bit, 24-bit, 32-bit) by dividing
+        by the actual max amplitude instead of assuming 16-bit.
+        """
+        if audio_data.ndim > 1:
+            audio_data = audio_data.squeeze()
+
+        if audio_data.dtype != np.float32:
+            audio_data = audio_data.astype(np.float32)
+
+        max_val = np.max(np.abs(audio_data))
+        if max_val > 1.0:
+            audio_data = audio_data / max_val
+
+        return audio_data
 
     def transcribe_file(
         self,
@@ -228,7 +312,22 @@ class SpeechToText:
             if sf is not None:
                 try:
                     audio_data, sr = sf.read(audio_path, dtype="float32")
-                    return self.transcribe_audio_data(audio_data, sampling_rate=sr, language=language, word_timestamps=word_timestamps)
+                    # [Fix #1] Inline the transcription here instead of delegating
+                    # to transcribe_audio_data, so start_time includes file I/O.
+                    audio_data = self._normalize_audio(audio_data)
+                    out = self.model({"raw": audio_data, "sampling_rate": sr})
+                    transcription_time = time.time() - start_time
+                    full_text = out.get("text", "").strip()
+                    duration = len(audio_data) / float(sr) if len(audio_data) > 0 else 0.0
+
+                    return TranscriptionResult(
+                        text=full_text,
+                        language=language or "auto",
+                        language_probability=1.0,
+                        duration=duration,
+                        segments=[SegmentData(id=1, start=0.0, end=duration, text=full_text, avg_logprob=0.0, no_speech_prob=0.0)],
+                        transcription_time_sec=transcription_time,
+                    )
                 except Exception as e:
                     logger.debug(f"Soundfile read fallback to pipeline path: {e}")
 
@@ -281,46 +380,8 @@ class SpeechToText:
                 vad_filter=vad_filter,
                 initial_prompt=initial_prompt,
             )
-
-            segments: List[SegmentData] = []
-            full_text_parts: List[str] = []
-
-            for seg in segments_raw:
-                words = []
-                if word_timestamps and getattr(seg, "words", None):
-                    words = [
-                        WordTiming(
-                            word=w.word,
-                            start=w.start,
-                            end=w.end,
-                            probability=w.probability,
-                        )
-                        for w in seg.words
-                    ]
-                
-                segments.append(
-                    SegmentData(
-                        id=seg.id,
-                        start=seg.start,
-                        end=seg.end,
-                        text=seg.text,
-                        avg_logprob=seg.avg_logprob,
-                        no_speech_prob=seg.no_speech_prob,
-                        words=words,
-                    )
-                )
-                if seg.text.strip():
-                    full_text_parts.append(seg.text.strip())
-
-            transcription_time = time.time() - start_time
-            return TranscriptionResult(
-                text=" ".join(full_text_parts),
-                language=getattr(info, "language", "unknown"),
-                language_probability=getattr(info, "language_probability", 0.0),
-                duration=getattr(info, "duration", 0.0),
-                segments=segments,
-                transcription_time_sec=transcription_time,
-            )
+            # [Fix #5] Use shared helper instead of duplicated parsing
+            return self._parse_faster_whisper_output(segments_raw, info, start_time, word_timestamps)
 
     def transcribe_audio_data(
         self,
@@ -333,15 +394,8 @@ class SpeechToText:
         """
         Transcribe an in-memory 1D float32 NumPy audio array (PCM samples).
         """
-        if audio_data.ndim > 1:
-            audio_data = audio_data.squeeze()
-
-        if audio_data.dtype != np.float32:
-            audio_data = audio_data.astype(np.float32)
-
-        max_val = np.max(np.abs(audio_data))
-        if max_val > 1.0:
-            audio_data = audio_data / 32768.0
+        # [Fix #2] Use safe normalization that handles any PCM bit depth
+        audio_data = self._normalize_audio(audio_data)
 
         if self.backend == "transformers":
             start_time = time.time()
@@ -367,49 +421,11 @@ class SpeechToText:
                 word_timestamps=word_timestamps,
                 vad_filter=vad_filter,
             )
-
-            segments: List[SegmentData] = []
-            full_text_parts: List[str] = []
-
-            for seg in segments_raw:
-                words = []
-                if word_timestamps and getattr(seg, "words", None):
-                    words = [
-                        WordTiming(
-                            word=w.word,
-                            start=w.start,
-                            end=w.end,
-                            probability=w.probability,
-                        )
-                        for w in seg.words
-                    ]
-                
-                segments.append(
-                    SegmentData(
-                        id=seg.id,
-                        start=seg.start,
-                        end=seg.end,
-                        text=seg.text,
-                        avg_logprob=seg.avg_logprob,
-                        no_speech_prob=seg.no_speech_prob,
-                        words=words,
-                    )
-                )
-                if seg.text.strip():
-                    full_text_parts.append(seg.text.strip())
-
-            transcription_time = time.time() - start_time
-            duration = getattr(info, "duration", 0.0)
-            if duration == 0.0 and len(audio_data) > 0:
-                duration = len(audio_data) / float(sampling_rate)
-
-            return TranscriptionResult(
-                text=" ".join(full_text_parts),
-                language=getattr(info, "language", "unknown"),
-                language_probability=getattr(info, "language_probability", 0.0),
-                duration=duration,
-                segments=segments,
-                transcription_time_sec=transcription_time,
+            # [Fix #5] Use shared helper instead of duplicated parsing
+            return self._parse_faster_whisper_output(
+                segments_raw, info, start_time, word_timestamps,
+                fallback_audio_length=len(audio_data),
+                fallback_sample_rate=float(sampling_rate),
             )
 
     def stream_microphone(
@@ -441,7 +457,9 @@ class SpeechToText:
         
         block_size = int(sample_rate * 0.5)
         target_samples = int(sample_rate * chunk_duration)
-        audio_buffer = np.zeros(0, dtype=np.float32)
+        # [Fix #6] Use a list of chunks instead of np.append to avoid O(n²) copies
+        buffer_chunks: List[np.ndarray] = []
+        buffer_len = 0
 
         try:
             with sd.InputStream(
@@ -454,11 +472,17 @@ class SpeechToText:
                 while True:
                     try:
                         block = audio_queue.get(timeout=1.0)
-                        audio_buffer = np.append(audio_buffer, block.flatten())
+                        flat_block = block.flatten()
+                        buffer_chunks.append(flat_block)
+                        buffer_len += len(flat_block)
 
-                        if len(audio_buffer) >= target_samples:
+                        if buffer_len >= target_samples:
+                            audio_buffer = np.concatenate(buffer_chunks)
                             chunk_to_process = audio_buffer[:target_samples]
-                            audio_buffer = audio_buffer[target_samples:]
+                            leftover = audio_buffer[target_samples:]
+                            # Reset buffer with leftover
+                            buffer_chunks = [leftover] if len(leftover) > 0 else []
+                            buffer_len = len(leftover)
 
                             rms_energy = np.sqrt(np.mean(chunk_to_process ** 2))
                             if rms_energy < energy_threshold:
@@ -481,4 +505,6 @@ class SpeechToText:
         except KeyboardInterrupt:
             logger.info("Microphone streaming stopped by user.")
         except Exception as e:
+            # [Fix #4] Log the error and re-raise so the caller knows streaming failed
             logger.error(f"Live microphone capture error: {e}")
+            raise

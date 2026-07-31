@@ -5,9 +5,13 @@ Demonstration of SpeechToText supporting Apple Silicon MPS (Metal Performance Sh
 """
 
 import json
+import logging
 import numpy as np
 from stt import SpeechToText
 from generate_sample_audio import generate_test_wav
+
+# Configure logging so library messages are visible
+logging.basicConfig(level=logging.INFO, format="[%(name)s %(levelname)s] %(message)s")
 
 
 def run_demo():
