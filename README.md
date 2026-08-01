@@ -124,12 +124,15 @@ from stt import SpeechToText
 
 stt = SpeechToText(model_size="base", device="auto")
 
-def on_text_detected(text, result):
-    print(f"[Live Mic ({result.language})] -> {text}")
+# 1. Continuous Streaming Mode (sliding window)
+for result in stt.stream_microphone(chunk_duration=3.0):
+    print("Transcribed:", result.text)
 
-# Continuously transcribes microphone input in sliding windows
-for result in stt.stream_microphone(chunk_duration=3.0, callback=on_text_detected):
-    pass
+# 2. Push-To-Talk Mode
+is_button_pressed = False  # Set to True when key/button is held down
+
+for result in stt.stream_microphone(is_active_fn=lambda: is_button_pressed):
+    print("Transcribed Utterance:", result.text)
 ```
 
 ---
@@ -145,7 +148,24 @@ for result in stt.stream_microphone(chunk_duration=3.0, callback=on_text_detecte
 ### Methods
 - `transcribe_file(audio_path, language=None, word_timestamps=True)` -> `TranscriptionResult`
 - `transcribe_audio_data(audio_data, sampling_rate=16000)` -> `TranscriptionResult`
-- `stream_microphone(chunk_duration=3.0, callback=None, energy_threshold=0.01)` -> `Generator[TranscriptionResult]`
+- `stream_microphone(chunk_duration=3.0, callback=None, energy_threshold=0.01, is_active_fn=None)` -> `Generator[TranscriptionResult]`
+
+---
+
+## 🏃 Running Demos
+
+- **Apple Silicon MPS GPU Demo**:
+  ```bash
+  python demo.py
+  ```
+- **Continuous Microphone Streaming Demo**:
+  ```bash
+  python demo_mic.py
+  ```
+- **Push-To-Talk Interactive Terminal Demo**:
+  ```bash
+  python demo_ptt.py
+  ```
 
 ### `TranscriptionResult` Attributes
 - `.text`: Full transcribed string.

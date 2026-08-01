@@ -435,9 +435,19 @@ class SpeechToText:
         language: Optional[str] = None,
         callback: Optional[Callable[[str, TranscriptionResult], None]] = None,
         energy_threshold: float = 0.01,
+        is_active_fn: Optional[Callable[[], bool]] = None,
     ) -> Generator[TranscriptionResult, None, None]:
         """
         Stream live microphone audio asynchronously using a thread-safe Queue.
+
+        :param sample_rate: Audio sampling rate in Hz (default 16000)
+        :param chunk_duration: Window duration in seconds (for continuous streaming)
+        :param language: Target language or None for auto-detect
+        :param callback: Callback function triggered on new transcription
+        :param energy_threshold: Minimum RMS audio volume threshold to skip silence
+        :param is_active_fn: Optional function returning True while Push-To-Talk is active.
+                             When provided, audio is recorded while active and transcribed upon release.
+        :yields: TranscriptionResult for each transcribed audio chunk
         """
         try:
             import sounddevice as sd
@@ -453,13 +463,14 @@ class SpeechToText:
                 logger.warning("Audio input overflow detected in hardware driver.")
             audio_queue.put(indata.copy())
 
-        logger.info(f"Starting live microphone stream on '{self.device}' ({chunk_duration}s window @ {sample_rate}Hz)...")
+        mode_str = "Push-To-Talk" if is_active_fn is not None else f"{chunk_duration}s continuous window"
+        logger.info(f"Starting live microphone stream on '{self.device}' [{mode_str} @ {sample_rate}Hz]...")
         
         block_size = int(sample_rate * 0.5)
         target_samples = int(sample_rate * chunk_duration)
-        # [Fix #6] Use a list of chunks instead of np.append to avoid O(n²) copies
         buffer_chunks: List[np.ndarray] = []
         buffer_len = 0
+        was_active = False
 
         try:
             with sd.InputStream(
@@ -471,8 +482,39 @@ class SpeechToText:
             ):
                 while True:
                     try:
-                        block = audio_queue.get(timeout=1.0)
+                        block = audio_queue.get(timeout=0.2)
                         flat_block = block.flatten()
+
+                        # Push-To-Talk Mode
+                        if is_active_fn is not None:
+                            is_currently_active = is_active_fn()
+
+                            if is_currently_active:
+                                buffer_chunks.append(flat_block)
+                                buffer_len += len(flat_block)
+                                was_active = True
+                            elif was_active and buffer_len > 0:
+                                # PTT button just released — transcribe full recorded utterance
+                                audio_buffer = np.concatenate(buffer_chunks)
+                                buffer_chunks = []
+                                buffer_len = 0
+                                was_active = False
+
+                                rms_energy = np.sqrt(np.mean(audio_buffer ** 2))
+                                if rms_energy >= energy_threshold:
+                                    result = self.transcribe_audio_data(
+                                        audio_buffer,
+                                        sampling_rate=sample_rate,
+                                        language=language,
+                                        vad_filter=True,
+                                    )
+                                    if result.text.strip():
+                                        if callback:
+                                            callback(result.text, result)
+                                        yield result
+                            continue
+
+                        # Default Continuous Streaming Mode
                         buffer_chunks.append(flat_block)
                         buffer_len += len(flat_block)
 
@@ -480,7 +522,6 @@ class SpeechToText:
                             audio_buffer = np.concatenate(buffer_chunks)
                             chunk_to_process = audio_buffer[:target_samples]
                             leftover = audio_buffer[target_samples:]
-                            # Reset buffer with leftover
                             buffer_chunks = [leftover] if len(leftover) > 0 else []
                             buffer_len = len(leftover)
 
@@ -501,10 +542,28 @@ class SpeechToText:
                                 yield result
 
                     except Empty:
+                        # Handle case where user releases PTT button while queue is empty
+                        if is_active_fn is not None and was_active and not is_active_fn() and buffer_len > 0:
+                            audio_buffer = np.concatenate(buffer_chunks)
+                            buffer_chunks = []
+                            buffer_len = 0
+                            was_active = False
+
+                            rms_energy = np.sqrt(np.mean(audio_buffer ** 2))
+                            if rms_energy >= energy_threshold:
+                                result = self.transcribe_audio_data(
+                                    audio_buffer,
+                                    sampling_rate=sample_rate,
+                                    language=language,
+                                    vad_filter=True,
+                                )
+                                if result.text.strip():
+                                    if callback:
+                                        callback(result.text, result)
+                                    yield result
                         continue
         except KeyboardInterrupt:
             logger.info("Microphone streaming stopped by user.")
         except Exception as e:
-            # [Fix #4] Log the error and re-raise so the caller knows streaming failed
             logger.error(f"Live microphone capture error: {e}")
             raise
